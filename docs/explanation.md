@@ -122,7 +122,8 @@ considered invisible, and was allowed to update about once per second.
 
 ## Results
 
-Except where noted, the compositor ran inside a window on an AMD Cezanne laptop chip.
+Except where noted, the compositor ran inside a window on an AMD Ryzen 7 5700G with
+its integrated GPU.
 
 **Captures in 10 seconds, overview open, still screen**
 
