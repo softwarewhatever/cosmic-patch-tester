@@ -4,15 +4,33 @@ Unofficial, AI-assisted patches for [cosmic-comp](https://github.com/pop-os/cosm
 scripts to try them on Pop!_OS 24.04. Not affiliated with System76. Please don't report problems
 with the patched session upstream.
 
-## What it fixes
+## The problem
 
-With the workspace overview open, the compositor kept capturing every window in a loop, even with
-nothing changing on screen.
+With the workspace overview open, the compositor captured every window in an endless loop, even with
+nothing changing on screen. In a full Pop!_OS session run in a container, that cost 14% GPU and 20%
+of a CPU core. With the patches, both drop to 0%.
 
-1. Report only real changes of a window as damage
-2. Don't answer a capture before there is something new to show. This also fixes the overview
-   crashing when a window closes at the wrong moment
-3. Update the overview at full speed on every workspace and monitor, not just the first
+## Why it happened
+
+The overview asks for a new picture as soon as it gets one, and relies on the compositor to answer
+only when something changed. The compositor got two things wrong:
+
+- it reported the whole picture as changed every time, because it mixed up "the client's buffer is
+  outdated" with "the window changed"
+- it answered every request immediately, although the protocol lets it wait
+
+## What the patches do
+
+1. **Report only real changes** of a window as damage
+2. **Wait for a change** before answering. This also fixes a crash of the overview when a window
+   closes at the wrong moment
+3. **Update the overview at full speed** on every workspace and monitor, not just the first
+   workspace of the first monitor
+
+The hypothesis, how it was tested, all measurements and what is still unproven are in
+[docs/explanation.md](docs/explanation.md).
+
+**Not tested on real hardware output yet.** So far it only ran inside a window and in a container.
 
 ## Install
 
