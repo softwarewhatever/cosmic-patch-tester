@@ -1,0 +1,48 @@
+From cd636df06714efa2ab7913de02d0cb6402eebc56 Mon Sep 17 00:00:00 2001
+From: software-whatever <software.whatever@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:30 +0000
+Subject: [PATCH 3/3] state: Use namespace of the output for layer surfaces
+
+Since `OutputId` was included in the namespaces of layer surface elements,
+`update_primary_output` didn't find them anymore, except for the first
+workspace of the first output. Without a primary output, layer surfaces only
+got a frame callback about once per second.
+
+Compute the namespace the same way as when rendering.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/state.rs | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/state.rs b/src/state.rs
+index e3d859a9..8073ef79 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -11,7 +11,8 @@ use crate::{
+     dbus::DBusState,
+     input::{PointerFocusState, gestures::GestureState},
+     shell::{
+-        CosmicSurface, SeatExt, Shell, focus::target::KeyboardFocusTarget, grabs::SeatMoveGrabState,
++        CosmicSurface, OutputId, SeatExt, Shell, focus::target::KeyboardFocusTarget,
++        grabs::SeatMoveGrabState,
+     },
+     utils::prelude::OutputExt,
+     wayland::{
+@@ -1116,7 +1117,12 @@ impl Common {
+ 
+         // layer surfaces
+         for o in shell.outputs() {
+-            let namespace = shell.workspaces.active_num(o).1;
++            let workspace_idx = shell.workspaces.active_num(o).1;
++            let namespace = o
++                .user_data()
++                .get::<OutputId>()
++                .map(|id| id.namespace_for_workspace(workspace_idx))
++                .unwrap_or(workspace_idx);
+             let map = smithay::desktop::layer_map_for_output(o);
+             for layer_surface in map.layers() {
+                 layer_surface.with_surfaces(processor(Some(namespace)));
+-- 
+2.56.1
+

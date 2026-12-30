@@ -1,0 +1,1243 @@
+From 0bea06a27abf8b37a20c8e5208654ffb8c90beb8 Mon Sep 17 00:00:00 2001
+From: software-whatever <software.whatever@gmail.com>
+Date: Wed, 30 Dec 2026 03:03:47 +0000
+Subject: [PATCH 2/3] image-copy-capture: Wait for the source to change
+
+Answer the first capture of a session immediately, but hold on to later ones
+until there is damage to report, as the protocol intends. Clients capturing
+continuously, like the workspace overview, no longer keep the compositor
+rendering while nothing on the screen changes.
+
+Frames are only checked again after something happened, that might have changed
+their source: a commit, a scheduled render of the output (at most once per
+rendered frame) or a refresh. Windows waiting for a throttled frame callback
+keep a render scheduled, as captures don't do so implicitly anymore.
+
+Frames for an unmapped window are held as well, instead of asking the client
+for an empty buffer, which is a protocol error to allocate.
+
+Output captures and captures by a client, that also has a cursor session for
+the source, are never held.
+
+Known risk: xdg-desktop-portal-cosmic blocks its PipeWire loop on a capture. For
+a recording of an unchanging window without metadata cursor, stopping it waits
+until the window changes the next time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/backend/kms/mod.rs                        |   2 +-
+ src/backend/render/mod.rs                     |  32 +--
+ src/backend/winit.rs                          |   8 +-
+ src/backend/x11.rs                            |   5 +-
+ src/lib.rs                                    |  23 +-
+ src/libei.rs                                  |   2 +-
+ src/shell/element/surface.rs                  |  46 +++-
+ src/state.rs                                  |  56 ++++-
+ src/wayland/handlers/compositor.rs            |  12 +-
+ .../handlers/image_copy_capture/mod.rs        | 165 +++++++++++-
+ .../handlers/image_copy_capture/render.rs     | 237 +++++++++++++-----
+ .../handlers/image_copy_capture/user_data.rs  |  48 +++-
+ 12 files changed, 528 insertions(+), 108 deletions(-)
+
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index 1445859b..e61f44df 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -279,7 +279,7 @@ fn init_libinput(
+         state.process_input_event(event, crate::input::InputBackendId::Normal);
+ 
+         for output in state.common.shell.read().outputs() {
+-            state.backend.kms().schedule_render(output);
++            state.backend.schedule_render(output);
+         }
+     })
+     .map_err(|err| err.error)
+diff --git a/src/backend/render/mod.rs b/src/backend/render/mod.rs
+index 86a84efd..b2227747 100644
+--- a/src/backend/render/mod.rs
++++ b/src/backend/render/mod.rs
+@@ -15,7 +15,6 @@ use crate::{
+     backend::{
+         kms::render::gles::GbmGlowBackend,
+         render::{
+-            element::DamageElement,
+             shadow::{SHADOW_SHADER, ShadowShader},
+             wayland::{
+                 SurfaceRenderElement,
+@@ -78,9 +77,7 @@ use smithay::{
+     desktop::utils::bbox_from_surface_tree,
+     input::Seat,
+     output::{Output, OutputModeSource, OutputNoMode},
+-    utils::{
+-        IsAlive, Logical, Monotonic, Physical, Point, Rectangle, Scale, Size, Time, Transform,
+-    },
++    utils::{IsAlive, Monotonic, Physical, Point, Rectangle, Scale, Size, Time, Transform},
+     wayland::{compositor::with_states, dmabuf::get_dmabuf, session_lock::LockSurface},
+ };
+ 
+@@ -1280,7 +1277,6 @@ where
+                     &mut target,
+                     &mut state.damage_tracker,
+                     1,
+-                    None,
+                     shell,
+                     zoom_state.as_ref(),
+                     now,
+@@ -1384,7 +1380,6 @@ where
+             target,
+             damage_tracker,
+             age,
+-            None,
+             shell,
+             zoom_state.as_ref(),
+             now,
+@@ -1404,7 +1399,9 @@ where
+                     session.user_data().get::<SessionData>().unwrap(),
+                     frame,
+                     output.current_transform(),
+-                    |buffer, renderer, offscreen, _dt, source_dt, age, additional_damage| {
++                    // Rendering the output already waits for something to change
++                    false,
++                    |buffer, renderer, offscreen, _dt, source_dt, age, additional_damage, _| {
+                         let transform = output.current_transform();
+                         let mode_size = output
+                             .current_mode()
+@@ -1493,12 +1490,12 @@ where
+ 
+                         let buffers = render_element_buffers(renderer, &elements);
+ 
+-                        Ok(RenderedCapture {
++                        Ok(Some(RenderedCapture {
+                             rendered: !blit_damage.is_empty(),
+                             source_damage,
+                             sync,
+                             buffers,
+-                        })
++                        }))
+                     },
+                 )? {
+                     pending_image_copy_data.send_success_when_ready(
+@@ -1522,7 +1519,6 @@ pub fn render_workspace<'d, R>(
+     target: &mut R::Framebuffer<'_>,
+     damage_tracker: &'d mut OutputDamageTracker,
+     age: usize,
+-    additional_damage: Option<Vec<Rectangle<i32, Logical>>>,
+     shell: &Arc<parking_lot::RwLock<Shell>>,
+     zoom_level: Option<&ZoomState>,
+     now: Time<Monotonic>,
+@@ -1539,19 +1535,7 @@ where
+     CosmicMappedRenderElement<R>: RenderElement<R>,
+     WorkspaceRenderElement<R>: RenderElement<R>,
+ {
+-    let mut elements: Vec<CosmicElement<R>> = if let Some(additional_damage) = additional_damage {
+-        let output_geo = output.geometry().to_local(output).as_logical();
+-        additional_damage
+-            .into_iter()
+-            .filter_map(|rect| rect.intersection(output_geo))
+-            .map(DamageElement::new)
+-            .map(CosmicElement::from)
+-            .collect()
+-    } else {
+-        Vec::new()
+-    };
+-
+-    elements.extend(workspace_elements(
++    let elements = workspace_elements(
+         gpu,
+         renderer,
+         shell,
+@@ -1563,7 +1547,7 @@ where
+         cursor_mode,
+         element_filter,
+         None,
+-    )?);
++    )?;
+ 
+     let res = damage_tracker.render_output(
+         renderer,
+diff --git a/src/backend/winit.rs b/src/backend/winit.rs
+index 8f3d14c5..539ee3ea 100644
+--- a/src/backend/winit.rs
++++ b/src/backend/winit.rs
+@@ -6,7 +6,7 @@ use crate::{
+     shell::{Devices, SeatExt},
+     state::{BackendData, Common},
+     utils::prelude::*,
+-    wayland::protocols::drm::WlDrmState,
++    wayland::{handlers::image_copy_capture::mark_output_changed, protocols::drm::WlDrmState},
+ };
+ use anyhow::{Context, Result, anyhow};
+ use cosmic_comp_config::output::comp::{OutputConfig, TransformDef};
+@@ -338,12 +338,16 @@ impl State {
+                 output.set_preferred(mode);
+                 output.change_current_state(Some(mode), None, None, None);
+                 layer_map_for_output(output).arrange();
++                mark_output_changed(output);
+                 self.common.output_configuration_state.update();
+                 render_ping.ping();
+             }
+             WinitEvent::Redraw => render_ping.ping(),
+             WinitEvent::Input(event) => {
+-                self.process_input_event(event, crate::input::InputBackendId::Normal)
++                self.process_input_event(event, crate::input::InputBackendId::Normal);
++                for output in self.common.shell.read().outputs() {
++                    self.backend.schedule_render(output);
++                }
+             }
+             WinitEvent::CloseRequested => {
+                 self.common.should_stop = true;
+diff --git a/src/backend/x11.rs b/src/backend/x11.rs
+index ed92e844..77712139 100644
+--- a/src/backend/x11.rs
++++ b/src/backend/x11.rs
+@@ -6,7 +6,7 @@ use crate::{
+     shell::{Devices, SeatExt},
+     state::{BackendData, Common},
+     utils::prelude::*,
+-    wayland::protocols::drm::WlDrmState,
++    wayland::{handlers::image_copy_capture::mark_output_changed, protocols::drm::WlDrmState},
+ };
+ use anyhow::{Context, Result, anyhow};
+ use cosmic_comp_config::output::comp::OutputConfig;
+@@ -449,6 +449,7 @@ pub fn init_backend(
+                     output.set_preferred(mode);
+                     layer_map_for_output(output).arrange();
+                     state.common.output_configuration_state.update();
++                    mark_output_changed(output);
+                     surface.dirty = true;
+                     if !surface.pending {
+                         surface.render.ping();
+@@ -544,7 +545,7 @@ impl State {
+         self.process_input_event(event, crate::input::InputBackendId::Normal);
+         // TODO actually figure out the output
+         for output in self.common.shell.read().outputs() {
+-            self.backend.x11().schedule_render(output);
++            self.backend.schedule_render(output);
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index da239ef7..9892e3a7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -30,7 +30,10 @@ use wayland::protocols::{
+     keyboard_layout::KeyboardLayoutState, overlap_notify::OverlapNotifyState,
+ };
+ 
+-use crate::wayland::handlers::compositor::client_compositor_state;
++use crate::wayland::handlers::{
++    compositor::client_compositor_state,
++    image_copy_capture::{mark_workspaces_changed, update_pending_frames},
++};
+ 
+ use clap_lex::RawArgs;
+ 
+@@ -226,6 +229,22 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
+             }
+         }
+ 
++        update_pending_frames(state);
++        if !state.common.image_copy_capture_state.sessions().is_empty() {
++            let outputs = state
++                .common
++                .shell
++                .read()
++                .outputs()
++                .cloned()
++                .collect::<Vec<_>>();
++            for output in outputs {
++                if state.common.captured_window_awaits_frame(&output) {
++                    state.backend.schedule_frame(&output);
++                }
++            }
++        }
++
+         // send out events
+         let _ = state.common.display_handle.flush_clients();
+ 
+@@ -370,6 +389,8 @@ fn refresh(state: &mut State) {
+     }
+ 
+     state.common.refresh();
++    // Catches changes to workspaces, that don't schedule a render, like moving invisible windows
++    mark_workspaces_changed(&state.common.image_copy_capture_state);
+     {
+         let shell = state.common.shell.read();
+         for seat in shell.seats.iter() {
+diff --git a/src/libei.rs b/src/libei.rs
+index c30333e9..4181a23a 100644
+--- a/src/libei.rs
++++ b/src/libei.rs
+@@ -148,7 +148,7 @@ pub fn setup_ei(
+                                 data.process_input_event(other, backend_id);
+                                 if matches!(data.backend, BackendData::Kms(_)) {
+                                     for output in data.common.shell.read().outputs() {
+-                                        data.backend.kms().schedule_render(output);
++                                        data.backend.schedule_render(output);
+                                     }
+                                 }
+                             }
+diff --git a/src/shell/element/surface.rs b/src/shell/element/surface.rs
+index 259cc869..f398af00 100644
+--- a/src/shell/element/surface.rs
++++ b/src/shell/element/surface.rs
+@@ -54,8 +54,8 @@ use smithay::{
+     wayland::{
+         alpha_modifier::AlphaModifierSurfaceCachedState,
+         compositor::{
+-            SubsurfaceCachedState, SurfaceData, TraversalAction, get_parent, with_states,
+-            with_surface_tree_downward,
++            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_parent,
++            with_states, with_surface_tree_downward,
+         },
+         dmabuf::get_dmabuf,
+         seat::WaylandFocus,
+@@ -827,6 +827,48 @@ impl CosmicSurface {
+             .send_frame(output, time, throttle, primary_scan_out_output);
+     }
+ 
++    /// If any mapped surface of the window has a frame callback, that wasn't sent yet
++    pub fn awaits_frame_callback(&self) -> bool {
++        fn tree_awaits_frame_callback(surface: &WlSurface) -> bool {
++            let is_unmapped = |states: &SurfaceData| {
++                states
++                    .data_map
++                    .get::<RendererSurfaceStateUserData>()
++                    .is_some_and(|data| data.lock().unwrap().view().is_none())
++            };
++            let mut awaits = false;
++            with_surface_tree_downward(
++                surface,
++                (),
++                |_, states, _| {
++                    if is_unmapped(states) {
++                        TraversalAction::SkipChildren
++                    } else {
++                        TraversalAction::DoChildren(())
++                    }
++                },
++                |_, states, _| {
++                    awaits |= !is_unmapped(states)
++                        && !states
++                            .cached_state
++                            .get::<SurfaceAttributes>()
++                            .current()
++                            .frame_callbacks
++                            .is_empty();
++                },
++                |_, _, _| true,
++            );
++            awaits
++        }
++
++        self.wl_surface().is_some_and(|surface| {
++            tree_awaits_frame_callback(&surface)
++                || (self.0.toplevel().is_some()
++                    && PopupManager::popups_for_surface(&surface)
++                        .any(|(popup, _)| tree_awaits_frame_callback(popup.wl_surface())))
++        })
++    }
++
+     pub fn send_dmabuf_feedback<F1>(
+         &self,
+         output: &Output,
+diff --git a/src/state.rs b/src/state.rs
+index 6e11ca0f..e3d859a9 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -15,7 +15,10 @@ use crate::{
+     },
+     utils::prelude::OutputExt,
+     wayland::{
+-        handlers::{data_device::get_dnd_icon, image_copy_capture::SessionHolder},
++        handlers::{
++            data_device::get_dnd_icon,
++            image_copy_capture::{SessionHolder, mark_output_changed, mark_output_rendered},
++        },
+         protocols::{
+             a11y::A11yState,
+             corner_radius::CornerRadiusState,
+@@ -399,6 +402,13 @@ impl BackendData {
+     }
+ 
+     pub fn schedule_render(&mut self, output: &Output) {
++        // Do this for every backend, even if they don't need to be told to render
++        mark_output_changed(output);
++        self.schedule_frame(output);
++    }
++
++    /// Schedule a render without anything on the output having changed
++    pub fn schedule_frame(&mut self, output: &Output) {
+         match self {
+             BackendData::Winit(_) => {} // We cannot do this on the winit backend.
+             // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
+@@ -621,6 +631,7 @@ impl LockedBackend<'_> {
+         std::mem::drop(shell_ref);
+ 
+         for output in active_outputs {
++            mark_output_changed(&output);
+             match self {
+                 LockedBackend::Winit(_) => {} // We cannot do this on the winit backend.
+                 // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
+@@ -1333,8 +1344,51 @@ impl Common {
+         }
+     }
+ 
++    /// If a captured window is still waiting for a frame callback from [`Self::send_frames`].
++    ///
++    /// Commits of invisible windows don't cause a render, and `send_frames` skips windows it
++    /// sent a callback to too recently. So without rendering again they would stop updating.
++    pub fn captured_window_awaits_frame(&self, output: &Output) -> bool {
++        // NOTE: Keep in sync with the windows throttled by `SCREENCOPY_THROTTLE` in `send_frames`
++        fn is_captured(session_holder: &impl SessionHolder) -> bool {
++            !session_holder.sessions().is_empty() || !session_holder.cursor_sessions().is_empty()
++        }
++        let awaits_frame =
++            |window: &CosmicSurface| is_captured(window) && window.awaits_frame_callback();
++
++        let shell = self.shell.read();
++        let Some(set) = shell.workspaces.sets.get(output) else {
++            return false;
++        };
++        let active = shell.active_space(output).map(|w| w.handle);
++
++        set.sticky_layer
++            .mapped()
++            .any(|mapped| mapped.windows().any(|(window, _)| awaits_frame(&window)))
++            || set.workspaces.iter().any(|space| {
++                let space_captured = Some(space.handle) != active && is_captured(space);
++                let awaits_frame = |window: &CosmicSurface| {
++                    (space_captured || is_captured(window)) && window.awaits_frame_callback()
++                };
++                space
++                    .get_fullscreen(shell.seats.last_active())
++                    .is_some_and(|fs| awaits_frame(&fs.surface))
++                    || space
++                        .mapped()
++                        .any(|mapped| mapped.windows().any(|(window, _)| awaits_frame(&window)))
++            })
++            || set.workspaces.iter().any(|space| {
++                space
++                    .minimized_windows
++                    .iter()
++                    .any(|m| m.windows().any(|window| awaits_frame(&window)))
++            })
++    }
++
+     #[profiling::function]
+     pub fn send_frames(&self, output: &Output, sequence: Option<usize>) {
++        mark_output_rendered(output);
++
+         // NOTE: Keep in sync with surface iteration in `render_input_order_internal`
+ 
+         let time = self.clock.now();
+diff --git a/src/wayland/handlers/compositor.rs b/src/wayland/handlers/compositor.rs
+index 995ca0fe..fc11582f 100644
+--- a/src/wayland/handlers/compositor.rs
++++ b/src/wayland/handlers/compositor.rs
+@@ -1,6 +1,9 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+-use crate::{shell::grabs::SeatMoveGrabState, state::ClientState, utils::prelude::*};
++use crate::{
++    shell::grabs::SeatMoveGrabState, state::ClientState, utils::prelude::*,
++    wayland::handlers::image_copy_capture::mark_surface_changed,
++};
+ use calloop::Interest;
+ use smithay::{
+     backend::{
+@@ -272,6 +275,13 @@ impl CompositorHandler for State {
+ 
+         let mut shell = self.common.shell.write();
+ 
++        mark_surface_changed(
++            &self.common.image_copy_capture_state,
++            &self.common.popups,
++            &shell,
++            surface,
++        );
++
+         // schedule a new render
+         if let Some(output) = shell.visible_output_for_surface(surface) {
+             self.backend.schedule_render(output);
+diff --git a/src/wayland/handlers/image_copy_capture/mod.rs b/src/wayland/handlers/image_copy_capture/mod.rs
+index 14f7b1a7..a2e80295 100644
+--- a/src/wayland/handlers/image_copy_capture/mod.rs
++++ b/src/wayland/handlers/image_copy_capture/mod.rs
+@@ -16,12 +16,15 @@ use smithay::{
+             utils::with_renderer_surface_state,
+         },
+     },
+-    desktop::space::SpaceElement,
++    desktop::{PopupManager, space::SpaceElement},
+     input::{Seat, pointer::PointerHandle},
+     output::Output,
+-    reexports::wayland_server::protocol::{wl_pointer::WlPointer, wl_shm::Format as ShmFormat},
+-    utils::{Buffer as BufferCoords, Point, Rectangle, Size, Transform},
++    reexports::wayland_server::protocol::{
++        wl_pointer::WlPointer, wl_shm::Format as ShmFormat, wl_surface::WlSurface,
++    },
++    utils::{Buffer as BufferCoords, IsAlive, Point, Rectangle, Size, Transform},
+     wayland::{
++        compositor::get_parent,
+         dmabuf::get_dmabuf,
+         image_capture_source::ImageCaptureSource,
+         image_copy_capture::{
+@@ -39,14 +42,20 @@ use crate::{
+     utils::prelude::{
+         OutputExt, PointExt, PointGlobalExt, PointLocalExt, RectExt, RectLocalExt, SeatExt,
+     },
+-    wayland::protocols::image_capture_source::ImageCaptureSourceKind,
++    wayland::{
++        handlers::xdg_shell::popup::get_popup_toplevel,
++        protocols::image_capture_source::ImageCaptureSourceKind,
++    },
+ };
+ 
+ mod render;
+ mod user_data;
+ pub use self::render::*;
+ use self::user_data::*;
+-pub use self::user_data::{FrameHolder, ImageCopySessions, SessionData, SessionHolder};
++pub use self::user_data::{
++    FrameHolder, ImageCopySessions, SessionData, SessionHolder, mark_output_changed,
++    mark_output_rendered,
++};
+ 
+ fn default_cursor_size() -> Size<i32, BufferCoords> {
+     Size::new(64, 64)
+@@ -348,6 +357,12 @@ impl ImageCopyCaptureHandler for State {
+     }
+ 
+     fn frame_aborted(&mut self, frame: FrameRef) {
++        for session in self.common.image_copy_capture_state.sessions() {
++            if let Some(data) = session.user_data().get::<SessionData>() {
++                data.lock().unwrap().pending.take_if(|f| *f == frame);
++            }
++        }
++
+         let shell = self.common.shell.read();
+         for mut output in shell.outputs().cloned() {
+             output.remove_frame(&frame);
+@@ -355,6 +370,10 @@ impl ImageCopyCaptureHandler for State {
+     }
+ 
+     fn session_destroyed(&mut self, session: SessionRef) {
++        if let Some(data) = session.user_data().get::<SessionData>() {
++            data.lock().unwrap().pending.take();
++        }
++
+         match ImageCaptureSourceKind::from_source(&session.source()) {
+             ImageCaptureSourceKind::Output(weak) => {
+                 if let Some(mut output) = weak.upgrade() {
+@@ -409,6 +428,142 @@ impl ImageCopyCaptureHandler for State {
+     }
+ }
+ 
++fn has_pending_frame(session: &SessionRef) -> bool {
++    session
++        .user_data()
++        .get::<SessionData>()
++        .is_some_and(|data| data.lock().unwrap().pending.is_some())
++}
++
++fn mark_session_changed(session: &SessionRef) {
++    if let Some(data) = session.user_data().get::<SessionData>() {
++        data.lock().unwrap().changed = true;
++    }
++}
++
++/// Have frames waiting on a source containing `surface` be checked again.
++///
++/// This includes windows on invisible workspaces, which don't cause any output to be rendered.
++pub fn mark_surface_changed(
++    state: &ImageCopyCaptureState,
++    popups: &PopupManager,
++    shell: &Shell,
++    surface: &WlSurface,
++) {
++    let pending = state
++        .sessions()
++        .iter()
++        .filter(|session| has_pending_frame(session))
++        .collect::<Vec<_>>();
++    if pending.is_empty() {
++        return;
++    }
++
++    let mut root = surface.clone();
++    while let Some(parent) = get_parent(&root) {
++        root = parent;
++    }
++    // Popups are part of workspaces, but not of the capture of their window
++    let popup_parent = popups
++        .find_popup(&root)
++        .and_then(|popup| get_popup_toplevel(&popup));
++    let workspace = shell.workspace_for_surface(popup_parent.as_ref().unwrap_or(&root));
++
++    for session in pending {
++        let changed = match ImageCaptureSourceKind::from_source(&session.source()) {
++            ImageCaptureSourceKind::Workspace(handle) => {
++                workspace.as_ref().is_some_and(|(h, _)| *h == handle)
++            }
++            ImageCaptureSourceKind::Toplevel(toplevel) => {
++                popup_parent.is_none()
++                    && toplevel
++                        .upgrade()
++                        .is_some_and(|toplevel| toplevel.wl_surface().as_deref() == Some(&root))
++            }
++            ImageCaptureSourceKind::Output(_) | ImageCaptureSourceKind::Destroyed => false,
++        };
++        if changed {
++            mark_session_changed(session);
++        }
++    }
++}
++
++/// Have all frames waiting on a workspace be checked again
++pub fn mark_workspaces_changed(state: &ImageCopyCaptureState) {
++    for session in state.sessions() {
++        if matches!(
++            ImageCaptureSourceKind::from_source(&session.source()),
++            ImageCaptureSourceKind::Workspace(_)
++        ) {
++            mark_session_changed(session);
++        }
++    }
++}
++
++/// Answer waiting frames, whose source was marked as changed.
++///
++/// Must not be called with the shell locked.
++pub fn update_pending_frames(state: &mut State) {
++    let changed_outputs = state
++        .common
++        .shell
++        .read()
++        .outputs()
++        .filter(|output| take_output_changed(output))
++        .cloned()
++        .collect::<Vec<_>>();
++    let pending = state
++        .common
++        .image_copy_capture_state
++        .sessions()
++        .iter()
++        .filter(|session| has_pending_frame(session))
++        .cloned()
++        .collect::<Vec<_>>();
++
++    for session in pending {
++        // `None` if the source is gone
++        let output_changed = match ImageCaptureSourceKind::from_source(&session.source()) {
++            ImageCaptureSourceKind::Workspace(handle) => state
++                .common
++                .shell
++                .read()
++                .workspaces
++                .space_for_handle(&handle)
++                .map(|workspace| changed_outputs.contains(workspace.output())),
++            ImageCaptureSourceKind::Toplevel(toplevel) => toplevel
++                .upgrade()
++                .filter(|toplevel| toplevel.alive())
++                .map(|_| session.draw_cursor() && !changed_outputs.is_empty()),
++            ImageCaptureSourceKind::Output(_) | ImageCaptureSourceKind::Destroyed => None,
++        };
++
++        let frame = {
++            let mut data = session
++                .user_data()
++                .get::<SessionData>()
++                .unwrap()
++                .lock()
++                .unwrap();
++            if !data.changed && output_changed == Some(false) {
++                continue;
++            }
++            data.changed = false;
++            data.pending.take()
++        };
++        let Some(frame) = frame else {
++            continue;
++        };
++
++        if output_changed.is_some() {
++            // Goes back to waiting, if there turns out to be no damage
++            state.frame(&session, frame);
++        } else {
++            frame.fail(CaptureFailureReason::Stopped);
++        }
++    }
++}
++
+ fn constraints_for_output(output: &Output, backend: &mut BackendData) -> Option<BufferConstraints> {
+     let mode = match output.current_mode() {
+         Some(mode) => mode.size.to_logical(1).to_buffer(1, Transform::Normal),
+diff --git a/src/wayland/handlers/image_copy_capture/render.rs b/src/wayland/handlers/image_copy_capture/render.rs
+index a66990e8..8c5cbe6c 100644
+--- a/src/wayland/handlers/image_copy_capture/render.rs
++++ b/src/wayland/handlers/image_copy_capture/render.rs
+@@ -37,15 +37,17 @@ use tracing::warn;
+ 
+ use crate::{
+     backend::render::{
+-        CursorMode, ElementFilter, RendererRef,
++        CLEAR_COLOR, CursorMode, ElementFilter, RendererRef,
+         cursor::{self, CursorRenderElement},
+         element::{AsGlowRenderer, CosmicElement, DamageElement},
+-        render_workspace,
+         wayland::SurfaceRenderElement,
++        workspace_elements,
+     },
+     shell::{CosmicMappedRenderElement, CosmicSurface, WorkspaceRenderElement},
+     state::{Common, KmsNodes, State},
+-    utils::prelude::{PointExt, PointGlobalExt, RectExt, RectLocalExt, SeatExt},
++    utils::prelude::{
++        OutputExt, PointExt, PointGlobalExt, RectExt, RectGlobalExt, RectLocalExt, SeatExt,
++    },
+     wayland::{
+         handlers::image_copy_capture::{
+             SessionData, SessionUserData, constraints_for_output, constraints_for_toplevel,
+@@ -270,11 +272,16 @@ pub struct RenderedCapture {
+     pub buffers: Vec<smithay::backend::renderer::utils::Buffer>,
+ }
+ 
++/// Render a frame of a session.
++///
++/// With `wait_for_change` the frame is kept in the session instead, if the source didn't change
++/// since the last one. In that case `render_fn` has to return `None` without rendering.
+ pub fn render_session<F, R>(
+     renderer: &mut R,
+     session: &SessionData,
+     frame: Frame,
+     transform: Transform,
++    wait_for_change: bool,
+     render_fn: F,
+ ) -> Result<Option<PendingImageCopyData>, DTError<R::Error>>
+ where
+@@ -287,7 +294,8 @@ where
+         &mut OutputDamageTracker,
+         usize,
+         Vec<Rectangle<i32, BufferCoords>>,
+-    ) -> Result<RenderedCapture, DTError<R::Error>>,
++        bool,
++    ) -> Result<Option<RenderedCapture>, DTError<R::Error>>,
+ {
+     let mut session_user_data = session.lock().unwrap();
+ 
+@@ -330,7 +338,11 @@ where
+         dt,
+         source_dt,
+         offscreen,
++        pending,
++        changed,
+     } = &mut *session_user_data;
++    // A new offscreen buffer needs to be filled, or later partial updates are missing the rest
++    let wait_for_change = wait_for_change && age != 0;
+     let mut fb = offscreen
+         .as_mut()
+         .map(|(_, tex)| renderer.bind(tex).map_err(DTError::Rendering))
+@@ -343,9 +355,23 @@ where
+         source_dt,
+         age,
+         frame.damage(),
+-    )?;
++        wait_for_change,
++    );
++    let result = match result {
++        Ok(Some(result)) => result,
++        Ok(None) => {
++            *pending = Some(frame);
++            *changed = false;
++            return Ok(None);
++        }
++        Err(err) => {
++            // The client never gets to see the damage we just tracked
++            *source_dt = OutputDamageTracker::from_mode_source(source_dt.mode().clone());
++            return Err(err);
++        }
++    };
+ 
+-    submit_buffer(
++    let result = submit_buffer(
+         frame,
+         renderer,
+         fb.as_mut(),
+@@ -354,8 +380,23 @@ where
+         &result.source_damage,
+         result.sync,
+         result.buffers,
+-    )
+-    .map_err(DTError::Rendering)
++    );
++    if result.is_err() {
++        *source_dt = OutputDamageTracker::from_mode_source(source_dt.mode().clone());
++    }
++    result.map_err(DTError::Rendering)
++}
++
++/// If the client also captures the cursor of the source.
++///
++/// Those clients might only pick up a new cursor position together with the next frame, like
++/// xdg-desktop-portal-cosmic does, so their frames can't wait for the source to change.
++fn captures_cursor(session: &SessionRef, source: &impl SessionHolder) -> bool {
++    let client = session.client();
++    source
++        .cursor_sessions()
++        .iter()
++        .any(|cursor_session| cursor_session.client() == client)
+ }
+ 
+ pub fn render_workspace_to_buffer(
+@@ -370,6 +411,7 @@ pub fn render_workspace_to_buffer(
+     };
+ 
+     let mut output = workspace.output().clone();
++    let wait_for_change = !captures_cursor(session, workspace);
+     let idx = shell.workspaces.idx_for_handle(&output, &handle).unwrap();
+     std::mem::drop(shell);
+ 
+@@ -400,11 +442,12 @@ pub fn render_workspace_to_buffer(
+         source_dt: &mut OutputDamageTracker,
+         age: usize,
+         additional_damage: Vec<Rectangle<i32, BufferCoords>>,
++        wait_for_change: bool,
+         draw_cursor: bool,
+         common: &mut Common,
+         output: &Output,
+         handle: (WorkspaceHandle, usize),
+-    ) -> Result<RenderedCapture, DTError<R::Error>>
++    ) -> Result<Option<RenderedCapture>, DTError<R::Error>>
+     where
+         R: AsGlowRenderer,
+         R::TextureId: Send + Clone + 'static,
+@@ -424,69 +467,56 @@ pub fn render_workspace_to_buffer(
+             .size
+             .to_logical(1)
+             .to_buffer(1, Transform::Normal); /* TODO: Mode is Buffer..., why is this Physical in the first place */
+-        let additional_damage = (!additional_damage.is_empty()).then(|| {
++        let output_geo = output.geometry().to_local(output).as_logical();
++        let mut elements: Vec<CosmicElement<R>> =
+             client_damage_to_physical(additional_damage, output.current_transform(), area)
+-                .map(|rect| {
++                .filter_map(|rect| {
+                     // Round up to not lose the edges with fractional scales
+                     rect.to_f64()
+                         .to_logical(output.current_scale().fractional_scale())
+                         .to_i32_up()
++                        .intersection(output_geo)
+                 })
+-                .collect()
+-        });
++                .map(DamageElement::new)
++                .map(CosmicElement::from)
++                .collect();
++        let client_elements = elements.len();
++        elements.extend(workspace_elements(
++            None,
++            renderer,
++            &common.shell,
++            None,
++            common.clock.now(),
++            output,
++            None,
++            handle,
++            cursor_mode,
++            ElementFilter::ExcludeWorkspaceOverview,
++            None,
++        )?);
+ 
+-        let (res, elements) = if let Ok(dmabuf) = get_dmabuf(buffer) {
++        let source_damage = source_damage(source_dt, &elements[client_elements..])?;
++        if source_damage.is_empty() && wait_for_change {
++            return Ok(None);
++        }
++
++        let res = if let Ok(dmabuf) = get_dmabuf(buffer) {
+             let mut dmabuf = dmabuf.clone();
+             let mut fb = renderer.bind(&mut dmabuf).map_err(DTError::Rendering)?;
+-            render_workspace(
+-                None,
+-                renderer,
+-                &mut fb,
+-                dt,
+-                age,
+-                additional_damage,
+-                &common.shell,
+-                None,
+-                common.clock.now(),
+-                output,
+-                None,
+-                handle,
+-                cursor_mode,
+-                ElementFilter::ExcludeWorkspaceOverview,
+-            )?
++            dt.render_output(renderer, &mut fb, age, &elements, CLEAR_COLOR)?
+         } else {
+             let target = offscreen.expect("shm buffers should have an offscreen target");
+-            render_workspace(
+-                None,
+-                renderer,
+-                target,
+-                dt,
+-                age,
+-                additional_damage,
+-                &common.shell,
+-                None,
+-                common.clock.now(),
+-                output,
+-                None,
+-                handle,
+-                cursor_mode,
+-                ElementFilter::ExcludeWorkspaceOverview,
+-            )?
++            dt.render_output(renderer, target, age, &elements, CLEAR_COLOR)?
+         };
+ 
+-        let client_elements = elements
+-            .iter()
+-            .take_while(|elem| matches!(elem, CosmicElement::Damage(_)))
+-            .count();
+-        let source_damage = source_damage(source_dt, &elements[client_elements..])?;
+         let buffers = render_element_buffers(renderer, &elements);
+ 
+-        Ok(RenderedCapture {
++        Ok(Some(RenderedCapture {
+             rendered: res.damage.is_some(),
+             source_damage,
+             sync: res.sync,
+             buffers,
+-        })
++        }))
+     }
+ 
+     let draw_cursor = session.draw_cursor();
+@@ -531,7 +561,15 @@ pub fn render_workspace_to_buffer(
+                 session.user_data().get::<SessionData>().unwrap(),
+                 frame,
+                 transform,
+-                |buffer, renderer, offscreen, dt, source_dt, age, additional_damage| {
++                wait_for_change,
++                |buffer,
++                 renderer,
++                 offscreen,
++                 dt,
++                 source_dt,
++                 age,
++                 additional_damage,
++                 wait_for_change| {
+                     render_fn(
+                         buffer,
+                         renderer,
+@@ -540,6 +578,7 @@ pub fn render_workspace_to_buffer(
+                         source_dt,
+                         age,
+                         additional_damage,
++                        wait_for_change,
+                         draw_cursor,
+                         common,
+                         &output,
+@@ -560,7 +599,15 @@ pub fn render_workspace_to_buffer(
+                 session.user_data().get::<SessionData>().unwrap(),
+                 frame,
+                 transform,
+-                |buffer, renderer, offscreen, dt, source_dt, age, additional_damage| {
++                wait_for_change,
++                |buffer,
++                 renderer,
++                 offscreen,
++                 dt,
++                 source_dt,
++                 age,
++                 additional_damage,
++                 wait_for_change| {
+                     render_fn(
+                         buffer,
+                         renderer,
+@@ -569,6 +616,7 @@ pub fn render_workspace_to_buffer(
+                         source_dt,
+                         age,
+                         additional_damage,
++                        wait_for_change,
+                         draw_cursor,
+                         common,
+                         &output,
+@@ -612,8 +660,17 @@ pub fn render_window_to_buffer(
+         return;
+     }
+ 
++    let wait_for_change = !captures_cursor(session, toplevel);
+     let buffer = frame.buffer();
+     let geometry = toplevel.geometry();
++    if geometry.size.is_empty() {
++        // Unmapped, usually about to be closed. Clients can't allocate an empty buffer,
++        // so wait for the window to be either destroyed or mapped again.
++        if let Some(data) = session.user_data().get::<SessionData>() {
++            data.lock().unwrap().pending = Some(frame);
++        }
++        return;
++    }
+     let buffer_size = buffer_dimensions(&buffer).unwrap();
+     if buffer_size != geometry.size.to_buffer(1, Transform::Normal) {
+         let Some(constraints) = constraints_for_toplevel(toplevel, &mut state.backend) else {
+@@ -639,11 +696,12 @@ pub fn render_window_to_buffer(
+         source_dt: &mut OutputDamageTracker,
+         age: usize,
+         additional_damage: Vec<Rectangle<i32, BufferCoords>>,
++        wait_for_change: bool,
+         draw_cursor: bool,
+         common: &mut Common,
+         toplevel: &CosmicSurface,
+         geometry: Rectangle<i32, Logical>,
+-    ) -> Result<RenderedCapture, DTError<R::Error>>
++    ) -> Result<Option<RenderedCapture>, DTError<R::Error>>
+     where
+         R: AsGlowRenderer,
+         R::TextureId: Send + Clone + 'static,
+@@ -750,6 +808,11 @@ pub fn render_window_to_buffer(
+             None,
+         );
+ 
++        let source_damage = source_damage(source_dt, &elements[client_elements..])?;
++        if source_damage.is_empty() && wait_for_change {
++            return Ok(None);
++        }
++
+         let res = if let Ok(dmabuf) = get_dmabuf(buffer) {
+             let mut dmabuf_clone = dmabuf.clone();
+             let mut fb = renderer
+@@ -761,15 +824,14 @@ pub fn render_window_to_buffer(
+             dt.render_output(renderer, fb, age, &elements, Color32F::TRANSPARENT)?
+         };
+ 
+-        let source_damage = source_damage(source_dt, &elements[client_elements..])?;
+         let buffers = render_element_buffers(renderer, &elements);
+ 
+-        Ok(RenderedCapture {
++        Ok(Some(RenderedCapture {
+             rendered: res.damage.is_some(),
+             source_damage,
+             sync: res.sync,
+             buffers,
+-        })
++        }))
+     }
+ 
+     let common = &mut state.common;
+@@ -806,7 +868,15 @@ pub fn render_window_to_buffer(
+             session.user_data().get::<SessionData>().unwrap(),
+             frame,
+             Transform::Normal,
+-            |buffer, renderer, offscreen, dt, source_dt, age, additional_damage| {
++            wait_for_change,
++            |buffer,
++             renderer,
++             offscreen,
++             dt,
++             source_dt,
++             age,
++             additional_damage,
++             wait_for_change| {
+                 render_fn(
+                     buffer,
+                     renderer,
+@@ -815,6 +885,7 @@ pub fn render_window_to_buffer(
+                     source_dt,
+                     age,
+                     additional_damage,
++                    wait_for_change,
+                     draw_cursor,
+                     common,
+                     toplevel,
+@@ -833,7 +904,15 @@ pub fn render_window_to_buffer(
+             session.user_data().get::<SessionData>().unwrap(),
+             frame,
+             Transform::Normal,
+-            |buffer, renderer, offscreen, dt, source_dt, age, additional_damage| {
++            wait_for_change,
++            |buffer,
++             renderer,
++             offscreen,
++             dt,
++             source_dt,
++             age,
++             additional_damage,
++             wait_for_change| {
+                 render_fn(
+                     buffer,
+                     renderer,
+@@ -842,6 +921,7 @@ pub fn render_window_to_buffer(
+                     source_dt,
+                     age,
+                     additional_damage,
++                    wait_for_change,
+                     draw_cursor,
+                     common,
+                     toplevel,
+@@ -900,9 +980,10 @@ pub fn render_cursor_to_buffer(
+         source_dt: &mut OutputDamageTracker,
+         age: usize,
+         additional_damage: Vec<Rectangle<i32, BufferCoords>>,
++        wait_for_change: bool,
+         common: &mut Common,
+         seat: &Seat<State>,
+-    ) -> Result<RenderedCapture, DTError<R::Error>>
++    ) -> Result<Option<RenderedCapture>, DTError<R::Error>>
+     where
+         R: AsGlowRenderer,
+         R::TextureId: Send + Clone + 'static,
+@@ -936,6 +1017,11 @@ pub fn render_cursor_to_buffer(
+             },
+         );
+ 
++        let source_damage = source_damage(source_dt, &elements[client_elements..])?;
++        if source_damage.is_empty() && wait_for_change {
++            return Ok(None);
++        }
++
+         let res = if let Ok(dmabuf) = get_dmabuf(buffer) {
+             let mut dmabuf_clone = dmabuf.clone();
+             let mut fb = renderer
+@@ -947,15 +1033,14 @@ pub fn render_cursor_to_buffer(
+             dt.render_output(renderer, fb, age, &elements, [0.0, 0.0, 0.0, 0.0])?
+         };
+ 
+-        let source_damage = source_damage(source_dt, &elements[client_elements..])?;
+         let buffers = render_element_buffers(renderer, &elements);
+ 
+-        Ok(RenderedCapture {
++        Ok(Some(RenderedCapture {
+             rendered: res.damage.is_some(),
+             source_damage,
+             sync: res.sync,
+             buffers,
+-        })
++        }))
+     }
+ 
+     let common = &mut state.common;
+@@ -977,7 +1062,15 @@ pub fn render_cursor_to_buffer(
+                 session.user_data().get::<SessionData>().unwrap(),
+                 frame,
+                 Transform::Normal,
+-                |buffer, renderer, offscreen, dt, source_dt, age, additional_damage| {
++                false,
++                |buffer,
++                 renderer,
++                 offscreen,
++                 dt,
++                 source_dt,
++                 age,
++                 additional_damage,
++                 wait_for_change| {
+                     render_fn(
+                         buffer,
+                         renderer,
+@@ -986,6 +1079,7 @@ pub fn render_cursor_to_buffer(
+                         source_dt,
+                         age,
+                         additional_damage,
++                        wait_for_change,
+                         common,
+                         seat,
+                     )
+@@ -1004,7 +1098,15 @@ pub fn render_cursor_to_buffer(
+                 session.user_data().get::<SessionData>().unwrap(),
+                 frame,
+                 Transform::Normal,
+-                |buffer, renderer, offscreen, dt, source_dt, age, additional_damage| {
++                false,
++                |buffer,
++                 renderer,
++                 offscreen,
++                 dt,
++                 source_dt,
++                 age,
++                 additional_damage,
++                 wait_for_change| {
+                     render_fn(
+                         buffer,
+                         renderer,
+@@ -1013,6 +1115,7 @@ pub fn render_cursor_to_buffer(
+                         source_dt,
+                         age,
+                         additional_damage,
++                        wait_for_change,
+                         common,
+                         seat,
+                     )
+diff --git a/src/wayland/handlers/image_copy_capture/user_data.rs b/src/wayland/handlers/image_copy_capture/user_data.rs
+index d4a72eee..09f527c3 100644
+--- a/src/wayland/handlers/image_copy_capture/user_data.rs
++++ b/src/wayland/handlers/image_copy_capture/user_data.rs
+@@ -1,6 +1,12 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+-use std::{cell::RefCell, sync::Mutex};
++use std::{
++    cell::RefCell,
++    sync::{
++        Mutex,
++        atomic::{AtomicU8, Ordering},
++    },
++};
+ 
+ use smithay::{
+     backend::renderer::{
+@@ -27,6 +33,44 @@ pub struct SessionUserData {
+     /// Decides what to report: only ever sees the elements of the source
+     pub source_dt: OutputDamageTracker,
+     pub offscreen: Option<(ContextId<GlesTexture>, GlesRenderbuffer)>,
++    /// Frame waiting for the source to change, a session can only have one at a time
++    pub pending: Option<Frame>,
++    /// The source might have changed since `pending` was last checked
++    pub changed: bool,
++}
++
++/// Changes to an output are only looked at once it rendered, so a burst of them, e.g. from a
++/// mouse with a high polling rate, doesn't cause more work than the output itself does.
++#[derive(Default)]
++struct OutputChanged(AtomicU8);
++
++impl OutputChanged {
++    const UNCHANGED: u8 = 0;
++    const CHANGED: u8 = 1;
++    const RENDERED: u8 = 2;
++
++    fn advance(output: &Output, from: u8, to: u8) -> bool {
++        output
++            .user_data()
++            .get_or_insert_threadsafe(OutputChanged::default)
++            .0
++            .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed)
++            .is_ok()
++    }
++}
++
++/// Have frames waiting on the contents of this output be checked again after its next render
++pub fn mark_output_changed(output: &Output) {
++    OutputChanged::advance(output, OutputChanged::UNCHANGED, OutputChanged::CHANGED);
++}
++
++pub fn mark_output_rendered(output: &Output) {
++    OutputChanged::advance(output, OutputChanged::CHANGED, OutputChanged::RENDERED);
++}
++
++/// If the output rendered, after being marked as changed
++pub fn take_output_changed(output: &Output) -> bool {
++    OutputChanged::advance(output, OutputChanged::RENDERED, OutputChanged::UNCHANGED)
+ }
+ 
+ impl SessionUserData {
+@@ -35,6 +79,8 @@ impl SessionUserData {
+             source_dt: OutputDamageTracker::from_mode_source(tracker.mode().clone()),
+             dt: tracker,
+             offscreen: None,
++            pending: None,
++            changed: false,
+         }
+     }
+ }
+-- 
+2.56.1
+
