@@ -4,7 +4,8 @@
 set -euo pipefail
 pid=$(pgrep -u "$(id -u)" -x cosmic-comp | head -1) || { echo "cosmic-comp is not running" >&2; exit 1; }
 gpu_ns() {
-    cat /proc/"$pid"/fdinfo/* 2>/dev/null | awk '
+    # Files the compositor closes meanwhile make cat fail, which pipefail would report as no GPU data
+    { cat /proc/"$pid"/fdinfo/* 2>/dev/null || true; } | awk '
         /^drm-client-id:/ { id = $2 }
         /^drm-engine-(gfx|render|compute):/ { t[id, $1] = $2; found = 1 }
         END { if (!found) exit 1; for (k in t) s += t[k]; printf "%.0f\n", s }'
