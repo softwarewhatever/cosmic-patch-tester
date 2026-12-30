@@ -6,6 +6,7 @@
 - [Patch 1: report only real changes](#patch-1-report-only-real-changes)
 - [Patch 2: wait for a change](#patch-2-wait-for-a-change)
 - [Patch 3: the overview on other workspaces and monitors](#patch-3-the-overview-on-other-workspaces-and-monitors)
+- [Patch 4: frosted glass](#patch-4-frosted-glass)
 - [Results](#results)
 - [What is not proven yet](#what-is-not-proven-yet)
 
@@ -120,6 +121,21 @@ considered invisible, and was allowed to update about once per second.
 
 **Fix.** Calculate the number the same way in both places.
 
+## Patch 4: frosted glass
+
+`0004-render-Derive-the-commit-of-blur-elements-from-their.patch`
+
+Found on real monitors: with frosted glass on, the endless loop was back despite patch 2.
+
+**Cause.** The compositor remembered the last blur settings of each window, and counted the blur as
+changed whenever they differed. But the same window is drawn with different settings: thumbnails of
+windows always use strength 9 and a scale of 100%, the screen uses the strength of the theme and the
+scale of the monitor. So each one made the other look changed. This is also in the original version,
+but makes no difference to the loop there, because it answers every request anyway.
+
+**Fix.** Work out the "changed" marker from the blur settings themselves. Each view then only
+compares with what it drew last itself.
+
 ## Results
 
 Except where noted, the compositor ran inside a window on an AMD Ryzen 7 5700G with
@@ -150,7 +166,31 @@ its integrated GPU.
 The second monitor was measured in a separate run, using a test build with two windows acting as
 monitors.
 
+**Real session on two 1920x1080 monitors with an AMD GPU, overview open, still screen**
+
+Measured with `measure.sh`, three runs each. Frosted glass was at `Medium`, the "Frosty" preset.
+
+| | GPU used by the compositor | CPU (one core) |
+|---|---|---|
+| Patches 1 to 3, frosted glass off | 0.1%, 0.1%, 0.1% | 0.1%, 0.1%, 0.1% |
+| Patches 1 to 3, frosted glass on | 86.5%, 0.1%, 86.3% | 93.3%, 0.2%, 93.1% |
+| Patches 1 to 4, frosted glass on, 3 terminals | 0.1%, 0.1%, 0.1% | 0.3%, 0.2%, 0.2% |
+
+The loop depends on timing, which probably explains the calm run in the second row. The original
+compositor hasn't been measured on this PC yet.
+
+**False changes in 10 still frames, one blurred window drawn for both the screen and a thumbnail**
+
+| Blur strength in the theme | Patches 1 to 3 | Patches 1 to 4 |
+|---|---|---|
+| `Medium` | 10 | 0 |
+| `Low2` | 10 | 0 |
+| `High`, the same strength as thumbnails | 0 | 0 |
+| `High`, monitor at 150% | 10 | 0 |
+
 **Checks that thumbnails stay correct**
+
+These were done before patch 4, and not repeated with frosted glass on.
 
 - While a request was waiting, a fresh capture was compared with the last thumbnail pixel by pixel:
   no outdated thumbnails across content changes, resizing, popups, focus, dragging and closing. With
@@ -161,9 +201,11 @@ monitors.
 
 ## What is not proven yet
 
-- **Real monitor output.** Everything above ran inside a window or a container. The code that drives
-  a real screen has been compiled but never run. That is what this repository is for.
-- **Real multi-monitor and multi-GPU setups**, and other GPU vendors.
+- **Other PCs.** On real monitors it was only tested on one PC. That is what this repository is for.
+- **Moving content on real monitors.** Only a still screen was measured there, not whether thumbnails
+  stay correct.
+- **How much better than the original on real monitors.** The original wasn't measured on that PC yet.
+- **Multi-GPU setups**, monitors with different scales, and other GPU vendors.
 - **Screen recording through the portal.** Only its code was read.
 - **A related leftover.** `take_presentation_feedback` has the same mistake as in patch 3. It appears
   to affect only extra timing details reported to programs, and was left alone.

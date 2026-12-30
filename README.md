@@ -26,11 +26,15 @@ only when something changed. The compositor got two things wrong:
    closes at the wrong moment
 3. **Update the overview at full speed** on every workspace and monitor, not just the first
    workspace of the first monitor
+4. **Don't mistake blur for a change.** With frosted glass on, the screen and the thumbnails kept
+   marking each other as changed, which brought the endless loop back
 
 The hypothesis, how it was tested, all measurements and what is still unproven are in
 [docs/explanation.md](docs/explanation.md).
 
-**Not tested on real hardware output yet.** So far it only ran inside a window and in a container.
+**Tested on real monitors, on one PC so far** (AMD GPU, two 1920x1080 monitors). With the overview open
+and nothing moving, the compositor stays at 0.1% GPU, also with frosted glass on. Results from other
+PCs are welcome.
 
 ## Install
 
